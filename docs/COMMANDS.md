@@ -53,6 +53,7 @@ You can leave it running; it needs no AI and no keyboard.
 | Go to a named place only (no task) | `ros2 run hcw_navigation go_to collection_A storage home` |
 | Missing container | `ros2 param set /task_manager reset_container false`, move the container away (see `08_Week3_Task_Manager_Results.md`, section 5), `ros2 run hcw_task request A`; afterwards `ros2 param set /task_manager reset_container true` |
 | Check the whole map and places | `scripts/test_all_places.sh` (about 6 minutes) |
+| Drive step and drop point rule, no simulation needed (about 10 s) | `ROS_DOMAIN_ID=77 python3 -m unittest src/hcw_task/test/test_navigate.py src/hcw_task/test/test_drop_check.py` |
 
 ## 6. Save work
 

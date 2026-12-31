@@ -62,7 +62,7 @@ box in the corridor that leaves a gap is driven around (completed), and a corrid
   because the stack was stopped for another reason are not in the log.
 - **One slow run:** run 74 (A) needed 98 s to reach the collection point instead of about 39 s, then completed. The cause was not
   investigated (probably a Nav2 recovery manoeuvre).
-- **Not tested:** Nav2 failing during the drive to storage with the container attached; more than one task at once (a second request is
+- **Not tested:** Nav2 failing during the drive to storage with the container attached (tested later, see section 9); more than one task at once (a second request is
   rejected); repeated runs on a different map or after a restart of the machine.
 - **The storage point** is a bay in the north corridor, not the real STORE room (see `05_Mapping_Navigation_Perception.md`).
 
@@ -132,3 +132,31 @@ camera's view (about 37 degrees to each side).
 
 **Test.** 8 tasks (A four times, B and C twice each, runs 121 to 128): 8 of 8 completed; navigate to A 39.5, 38.9, 39.2, 39.2 s (before the fix 6 of 11 recent trips to A took 84 to 98 s); B 24.2 and 24.1 s; C 13.6 and 13.3 s; speed 100 %.
 Four tasks at A is a small sample; the change is supported by the mechanism found in the logs as well as by the numbers.
+
+## 9. Drives that take too long, and the storage drop point (2026-12-31 and 2027-01-01)
+
+**The fault (run 138, 2026-11-11).** A box stood over the storage stop point. The drive to storage was stopped by the 360 s limit, as designed, but the task manager then read the result of the
+*previous* drive ("succeeded"). It released the container and reported the task as completed. The way home failed after 43 ms, because the new goal was sent while Nav2 was still cancelling the old one.
+
+**The fix** (`hcw_task/task_manager.py`, `hcw_task/drop_check.py`; design in `07_Task_Manager_Design.md`, section 4).
+
+- A drive that is not finished in time is a failure: 180 s to a room, 180 s to storage, 300 s home (simulated time). The next drive starts only after Nav2 has ended the old one.
+- Before the release the laser must show that the drop point is free: up to 3 checks, 5 s apart, then the task fails.
+
+**Tests without the simulator.** `src/hcw_task/test/test_navigate.py` repeats the fault with a stand-in for Nav2: the old code reports the stopped drive as an arrival and the drive home fails; the new code passes.
+`src/hcw_task/test/test_drop_check.py` tests the drop point rule.
+
+**Tests in the simulation** (window closed, runs 140 to 145; after each task the positions of the robot and the containers were read from Gazebo):
+
+| Run | Test | Result |
+|---|---|---|
+| 140 | Box of 1.2 m x 1.2 m placed over the storage stop point after the pickup (as in run 138) | FAILED as designed: "navigation to storage failed (not reached within 180 s)"; container back in room A; robot home |
+| 141, 142, 143 | Normal tasks A, B, C | 3 of 3 completed; container on the drop point; the earlier one back in its room |
+| 144 | Container of run 143 left on the drop point (`reset_container` false) | FAILED as designed after 3 checks: "storage drop point is not free"; container back in room A; robot home |
+| 145 | Box on the drop point, taken away after the first check | Completed at the second check |
+
+**Position along the corridor.** At the storage stop the robot believed it was at x 30.81 while Gazebo had it at x 31.02 (one measurement). Along the plain corridor wall the laser has little to line up with. The
+checked area is therefore wider than the container along the wall.
+
+**Limits.** Each fault was staged once. The laser sees one plane, 0.19 m above the floor: a 10 cm high object on the drop point was not noticed. The check was not run with the optional props loaded; a single
+box in the place of the nearest shelf unit did not disturb it.

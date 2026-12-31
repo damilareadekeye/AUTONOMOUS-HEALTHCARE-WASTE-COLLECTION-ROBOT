@@ -27,13 +27,15 @@ per run in `~/hcw_ws/results/runs.csv` and summarised in `docs/results/README.md
 | TC06 | Missing container at A | `ros2 param set /task_manager reset_container false`, container removed/not reset at A. Confirmed: run 86 | IDLE → NAVIGATE_TO_POINT → VERIFY (no tag) → wait, retry, up to 3 attempts → FAILED → RETURN_HOME → IDLE | FAILED, cause: `no container tag detected (expected 11)` | Task never reaches ATTACH; robot ends back at home |
 | TC07 | Missing container at B | Same mechanism at B. Confirmed: run 88 | Same as TC06 | FAILED, cause: `no container tag detected (expected 12)` | Same as TC06 |
 | TC07b | Missing container at C | Same mechanism at C. Confirmed: run 90 | Same as TC06 | FAILED, cause: `no container tag detected (expected 13)` | Same as TC06 |
-| TC10 | Obstacle blocking the corridor to a collection point | Place an obstacle in the corridor between home and a collection point. Tested: fails after about 64 s | IDLE → NAVIGATE_TO_POINT (Nav2 fails) → FAILED → RETURN_HOME → IDLE | FAILED, cause: `navigation to the collection point failed` | Task never reaches VERIFY |
+| TC10 | Obstacle blocking the corridor to a collection point | Place an obstacle in the corridor between home and a collection point. Tested: fails after about 64 s | IDLE → NAVIGATE_TO_POINT (Nav2 fails) → FAILED → RETURN_HOME → IDLE | FAILED, cause: `navigation to the collection point failed (<reason>)` | Task never reaches VERIFY |
 | TC10b | Obstacle that leaves a gap | A box in the corridor that leaves a gap for the robot to drive around. Tested | Normal full sequence, with a detour | COMPLETED | Task completes despite the obstacle |
-| TC11 | Obstacle blocking the corridor to storage | Same mechanism as TC10, obstacle placed between the collection point and storage, after a successful pickup. Not yet tested | IDLE → NAVIGATE_TO_POINT → VERIFY → ATTACH → NAVIGATE_TO_STORAGE (Nav2 fails) → FAILED → RETURN_HOME → IDLE | FAILED, cause: `navigation to storage failed`. The container is put back at its original place, not "released" at storage | Task reaches ATTACH but not RELEASE; container ends back at its original collection point |
+| TC11 | Obstacle blocking the corridor to storage | Same mechanism as TC10, obstacle placed between the collection point and storage, after a successful pickup. Tested: run 140 | IDLE → NAVIGATE_TO_POINT → VERIFY → ATTACH → NAVIGATE_TO_STORAGE (Nav2 fails) → FAILED → RETURN_HOME → IDLE | FAILED, cause: `navigation to storage failed (<reason>)`. The container is put back at its original place, not "released" at storage | Task reaches ATTACH but not RELEASE; container ends back at its original collection point |
 | TC12 | Task request while busy | Send a second `request` while a task is already running. Tested | N/A — first task's run is undisturbed | State `BUSY`, result `REJECTED`, cause `a task is already running`. Rejected, not queued | The first task's run is not disturbed; the second request is cleanly rejected |
 | TC13 | Invalid task request | `ros2 topic pub --once /hcw/task_request std_msgs/msg/String "data: 'Z'"`. Tested | Stays in IDLE | State `IDLE`, result `REJECTED`, cause `invalid request "Z" (use A, B or C)` | Robot does not move |
 | TC14 | Magnet failure (attach) | To be defined — covers `magnet failed to attach: <text>` | Reaches VERIFY, fails at ATTACH | FAILED, cause: `magnet failed to attach: <text>` | Task does not proceed to NAVIGATE_TO_STORAGE |
 | TC15 | Magnet failure (release) | To be defined — covers `magnet failed to release: <text>` | Reaches NAVIGATE_TO_STORAGE, fails at RELEASE | FAILED, cause: `magnet failed to release: <text>` | Task does not reach REPORT as COMPLETED |
+| TC16 | Drop point not free | `ros2 param set /task_manager reset_container false` after a delivery, so that the container stays on the drop point, then request another room. Tested: run 144 | Reaches RELEASE, three drop point checks 5 s apart → FAILED → RETURN_HOME → IDLE | FAILED, cause: `storage drop point is not free` | The container is not released at storage; it ends back at its original collection point |
+| TC17 | Drop point cleared in time | A box on the drop point, removed after the first check. Tested: run 145 | Normal full sequence, with a second drop point check | COMPLETED | The container is released only after the box is gone |
 
 Not included as simulation test cases: an unstable tag that briefly recovers or never stabilises.
 This cannot be reliably produced in the simulation and is instead covered by the unit test
@@ -46,8 +48,8 @@ all COMPLETED) plus **6 fault cases** (3 missing-container, 3 wrong-container, o
 B, C, all FAILED with the correct cause), for **36 runs total**. This exceeds the original 20 to
 30 target. Earlier batches under looser Nav2 settings (runs 20-55) showed intermittent failures
 at point A that were root-caused and fixed (tighter goal tolerance, realign retry); see
-`docs/09_Week4_Results.md` section 2 for that history. TC11, TC14 and TC15 are not yet covered by
-a real run and remain open for a future test session.
+`docs/09_Week4_Results.md` section 2 for that history. TC14 and TC15 are not yet covered by
+a real run and remain open for a future test session. TC11, TC16 and TC17 were run later (runs 140, 144 and 145).
 
 ## Notes
 

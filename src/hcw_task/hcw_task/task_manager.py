@@ -23,20 +23,29 @@ import time
 import cv2
 import numpy as np
 import rclpy
+import tf2_ros
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from nav2_simple_commander.robot_navigator import BasicNavigator, TaskResult
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import Image, LaserScan
 from std_msgs.msg import Int32, String
+
+from hcw_task.drop_check import BLOCKED, FREE, UNKNOWN, drop_point_state
 
 POINTS = {'A': 'collection_A', 'B': 'collection_B', 'C': 'collection_C'}
 VERIFY_TIMEOUT = 10.0      # s to wait for VERIFIED per attempt
 VERIFY_ATTEMPTS = 3
 VERIFY_WAIT = 3.0          # s between attempts
-NAV_TIMEOUT = 360.0        # s per navigation goal
+# Longest time (simulated s) for each drive; about twice the slowest normal one in runs 1-139.
+NAV_TIMEOUT = {'point': 180.0, 'storage': 180.0, 'home': 300.0}
+CANCEL_TIMEOUT = 10.0      # s to wait until Nav2 confirms that a cancelled goal has ended
+DROP_ATTEMPTS = 3          # checks of the storage drop point before the task fails
+DROP_WAIT = 5.0            # s between these checks (a person may be passing)
+DROP_SCANS = 3             # equal laser results in a row that make one check
+DROP_SCAN_TIMEOUT = 5.0    # s to wait for them
 CSV_COLUMNS = ['run_id', 'date', 'collection_point', 'wrong_container', 'obstacle', 'success', 'time_navigate_s',
                'time_verify_s', 'time_transport_s', 'failure_cause', 'notes']
 
@@ -62,6 +71,7 @@ class TaskManager(Node):
         self.queue = []
         self.busy = False
         self.task_id = self.last_run_id()          # continue the numbering of earlier sessions
+        self.in_storage = None                     # tag of the container that stands on the drop point
         self.target = {}
         self.magnet_status = ''
         self.status_pub = self.create_publisher(String, '/hcw/task_status', 10)
@@ -144,22 +154,55 @@ class TaskManager(Node):
         ok = self.wait_until(lambda: self.magnet_status.startswith(expect) or self.magnet_status.startswith('error'), timeout)
         return ok and self.magnet_status.startswith(expect), self.magnet_status
 
-    def navigate(self, name):
-        """Drive to a named place with Nav2. True on success."""
+    def navigate(self, name, timeout):
+        """Drive to a named place with Nav2. Returns (True, '') on arrival, otherwise (False, reason)."""
         loc = self.locations[name]
         pose = PoseStamped()
         pose.header.frame_id = 'map'
         pose.header.stamp = self.navigator.get_clock().now().to_msg()
         pose.pose.position.x, pose.pose.position.y = float(loc['x']), float(loc['y'])
         pose.pose.orientation.z, pose.pose.orientation.w = math.sin(loc['yaw'] / 2), math.cos(loc['yaw'] / 2)
-        self.navigator.goToPose(pose)
+        if not self.navigator.goToPose(pose):
+            return False, 'goal rejected by Nav2'
         start = self.now()
         while not self.navigator.isTaskComplete():
             rclpy.spin_once(self, timeout_sec=0.05)
-            if self.now() - start > NAV_TIMEOUT:
+            if self.now() - start > timeout:
+                # Do not ask getResult() here: until the cancelled goal has ended it still holds the result of the
+                # PREVIOUS goal, so a timeout looked like an arrival (run 138). Wait for the end before returning,
+                # because Nav2 drops a new goal that arrives while it is still cancelling.
                 self.navigator.cancelTask()
-                break
-        return self.navigator.getResult() == TaskResult.SUCCEEDED
+                self.wait_until(self.navigator.isTaskComplete, CANCEL_TIMEOUT)
+                return False, 'not reached within %d s' % timeout
+        if self.navigator.getResult() == TaskResult.SUCCEEDED:
+            return True, ''
+        return False, 'Nav2 gave up'
+
+    def check_drop_point(self):
+        """FREE, BLOCKED or UNKNOWN from the laser scan. Listens to the scan and TF only during the check."""
+        drop = (float(self.drop['x']), float(self.drop['y']), float(self.drop['yaw']))
+        buffer = tf2_ros.Buffer()
+        listener = tf2_ros.TransformListener(buffer, self)
+        states = []
+
+        def on_scan(msg):
+            try:
+                t = buffer.lookup_transform('map', msg.header.frame_id, rclpy.time.Time()).transform
+            except tf2_ros.TransformException:
+                return
+            q = t.rotation
+            yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+            states.append(drop_point_state(msg.ranges, msg.angle_min, msg.angle_increment, msg.range_min,
+                                           (t.translation.x, t.translation.y, yaw), drop))
+
+        sub = self.create_subscription(LaserScan, '/scan', on_scan, qos_profile_sensor_data)
+        try:
+            steady = self.wait_until(lambda: len(states) >= DROP_SCANS and len(set(states[-DROP_SCANS:])) == 1,
+                                     DROP_SCAN_TIMEOUT)
+            return states[-1] if steady else UNKNOWN
+        finally:
+            self.destroy_subscription(sub)
+            listener.unregister()
 
     def save_incident(self, tag, cause):
         """When verification fails, keep evidence: camera frame, robot pose, container position, tag status.
@@ -221,14 +264,18 @@ class TaskManager(Node):
 
         self.expected_pub.publish(Int32(data=0))
         if self.get_parameter('reset_container').value:
+            if self.in_storage not in (None, tag):                  # staff have emptied the storage bay
+                self.magnet('reset:%d' % self.in_storage, 'reset')
             self.magnet('reset:%d' % tag, 'reset')                  # container back at its place
+            self.in_storage = None
 
         # 1. drive to the collection point
         self.publish_status('NAVIGATE_TO_POINT')
         t0 = self.now()
-        if not self.navigate(place):
+        arrived, why = self.navigate(place, NAV_TIMEOUT['point'])
+        if not arrived:
             t_nav = self.now() - t0
-            return fail('navigation to the collection point failed')
+            return fail('navigation to the collection point failed (%s)' % why)
         t_nav = self.now() - t0
 
         # 2. verify the container (expected tag seen consistently, no other tag)
@@ -246,7 +293,7 @@ class TaskManager(Node):
                 # Realign: the tag can sit at the edge of the camera view if the robot stopped slightly
                 # off its heading (seen at point A). Send the same Nav2 goal again, then wait and retry.
                 self.publish_status('VERIFY', cause='realigning before attempt %d' % (attempt + 1))
-                self.navigate(place)
+                self.navigate(place, NAV_TIMEOUT['point'])
             self.spin_for(VERIFY_WAIT)
         t_verify = self.now() - t0
         self.expected_pub.publish(Int32(data=0))
@@ -265,17 +312,27 @@ class TaskManager(Node):
         # 4. transport to storage
         self.publish_status('NAVIGATE_TO_STORAGE')
         t0 = self.now()
-        if not self.navigate('storage'):
-            t_transport = self.now() - t0
-            return fail('navigation to storage failed')
+        arrived, why = self.navigate('storage', NAV_TIMEOUT['storage'])
         t_transport = self.now() - t0
+        if not arrived:
+            return fail('navigation to storage failed (%s)' % why)
 
-        # 5. release
-        self.publish_status('RELEASE')
+        # 5. release, only if the drop point is free
+        for attempt in range(1, DROP_ATTEMPTS + 1):
+            self.publish_status('RELEASE', cause='drop point check %d of %d' % (attempt, DROP_ATTEMPTS))
+            drop_state = self.check_drop_point()
+            if drop_state == FREE:
+                break
+            if attempt < DROP_ATTEMPTS:
+                self.spin_for(DROP_WAIT)
+        if drop_state != FREE:
+            return fail('storage drop point is not free' if drop_state == BLOCKED
+                        else 'storage drop point could not be checked (no usable laser data)')
         ok, text = self.magnet('release:%s,%s,%s' % (self.drop['x'], self.drop['y'], self.drop['yaw']), 'released')
         if not ok:
             return fail('magnet failed to release: %s' % text)
         attached = False
+        self.in_storage = tag
 
         # 6. report, 7. go home
         self.publish_status('REPORT', 'COMPLETED', '', time_navigate_s=round(t_nav, 1),
@@ -285,8 +342,9 @@ class TaskManager(Node):
 
     def go_home(self):
         self.publish_status('RETURN_HOME')
-        if not self.navigate('home'):
-            self.publish_status('RETURN_HOME', 'FAILED', 'could not return home')
+        arrived, why = self.navigate('home', NAV_TIMEOUT['home'])
+        if not arrived:
+            self.publish_status('RETURN_HOME', 'FAILED', 'could not return home (%s)' % why)
         self.busy = False
         self.publish_status('IDLE', 'IDLE')
 
